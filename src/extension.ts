@@ -12,15 +12,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
+import {CLOCKS_KEY, loadClocks, type ClockConfig} from './lib/clockConfig.js';
 import {
     formatPanelClock,
     formatPopoverDetails,
     type ClockFormatOptions,
-    type ClockPosition,
-    type LabelMode,
     type PanelClockParts,
     type PopoverClockDetails,
-    type TimeFormatMode,
 } from './lib/clockFormatter.js';
 import {loadTimezoneCatalog} from './lib/timezones.js';
 
@@ -158,9 +156,12 @@ export default class AdditionalTimezoneClockExtension extends Extension {
     private _settings: Gio.Settings | null = null;
     private _interfaceSettings: Gio.Settings | null = null;
     private _wallClock: GnomeDesktop.WallClock | null = null;
-    private _indicator: AdditionalTimezoneIndicator | null = null;
 
-    private _settingsSignalIds: number[] = [];
+    // _indicators[i] always displays _clocks[i].
+    private _clocks: ClockConfig[] = [];
+    private _indicators: AdditionalTimezoneIndicator[] = [];
+
+    private _settingsSignalId: number | null = null;
     private _interfaceSignalId: number | null = null;
     private _wallClockSignalId: number | null = null;
     private _timeoutId: number | null = null;
@@ -174,21 +175,9 @@ export default class AdditionalTimezoneClockExtension extends Extension {
         });
         this._wallClock = new GnomeDesktop.WallClock();
 
-        this._settingsSignalIds = [
-            this._settings.connect('changed::position', () => {
-                this._rebuildIndicator();
-            }),
-            this._settings.connect('changed::show-seconds', () => {
-                this._refresh();
-                this._scheduleNextTick();
-            }),
-            this._settings.connect('changed::timezone', () => this._refresh()),
-            this._settings.connect('changed::show-label', () => this._refresh()),
-            this._settings.connect('changed::label-mode', () => this._refresh()),
-            this._settings.connect('changed::custom-label', () => this._refresh()),
-            this._settings.connect('changed::time-format', () => this._refresh()),
-            this._settings.connect('changed::show-day-offset', () => this._refresh()),
-        ];
+        this._settingsSignalId = this._settings.connect(`changed::${CLOCKS_KEY}`, () => {
+            this._onClocksChanged();
+        });
 
         this._interfaceSignalId = this._interfaceSettings.connect('changed::clock-format', () => {
             this._refresh();
@@ -199,14 +188,14 @@ export default class AdditionalTimezoneClockExtension extends Extension {
             this._scheduleNextTick();
         });
 
-        this._addIndicator();
+        this._clocks = loadClocks(this._settings);
+        this._addIndicators();
         this._refresh();
         this._scheduleNextTick();
 
         loadTimezoneCatalog(this._cancellable)
             .then(() => {
-                if (this._indicator)
-                    this._refresh();
+                this._refresh();
             })
             .catch(() => {
                 // Ignore cancellation on disable; fallback city labels remain available.
@@ -236,93 +225,101 @@ export default class AdditionalTimezoneClockExtension extends Extension {
         }
         this._interfaceSettings = null;
 
-        if (this._settings) {
-            for (const signalId of this._settingsSignalIds)
-                this._settings.disconnect(signalId);
+        if (this._settings && this._settingsSignalId !== null) {
+            this._settings.disconnect(this._settingsSignalId);
+            this._settingsSignalId = null;
         }
-        this._settingsSignalIds = [];
         this._settings = null;
 
-        if (this._indicator) {
-            this._indicator.destroy();
-            this._indicator = null;
-        }
+        this._destroyIndicators();
+        this._clocks = [];
     }
 
-    private _getClockOptions(): ClockFormatOptions {
-        const settings = this._settings!;
-        const systemClockFormat =
-            this._interfaceSettings?.get_string('clock-format') === '12h' ? '12h' : '24h';
-
-        return {
-            timezoneId: settings.get_string('timezone'),
-            showLabel: settings.get_boolean('show-label'),
-            labelMode: settings.get_string('label-mode') as LabelMode,
-            customLabel: settings.get_string('custom-label'),
-            timeFormat: settings.get_string('time-format') as TimeFormatMode,
-            systemClockFormat,
-            showSeconds: settings.get_boolean('show-seconds'),
-            showDayOffset: settings.get_boolean('show-day-offset'),
-        };
-    }
-
-    private _getInsertIndex(position: ClockPosition): number {
-        const dateMenu = Main.panel.statusArea['dateMenu'] as PanelMenu.Button | undefined;
-        const centerBox = (Main.panel as unknown as {_centerBox?: St.BoxLayout})._centerBox;
-
-        if (dateMenu?.container && centerBox) {
-            const children = centerBox.get_children();
-            const dateMenuIndex = children.indexOf(dateMenu.container);
-            if (dateMenuIndex !== -1)
-                return position === 'left' ? dateMenuIndex : dateMenuIndex + 1;
-        }
-
-        return position === 'left' ? 0 : -1;
-    }
-
-    private _addIndicator(): void {
+    private _onClocksChanged(): void {
         if (!this._settings)
             return;
 
-        const position = this._settings.get_string('position') as ClockPosition;
-        const insertIndex = this._getInsertIndex(position);
+        const previousPositions = this._clocks.map(clock => clock.position).join();
+        this._clocks = loadClocks(this._settings);
 
-        this._indicator = new AdditionalTimezoneIndicator(
-            () => this.openPreferences(),
-            () => this._refreshPopover(),
-        );
+        // Only adding, removing, or repositioning clocks affects the panel layout.
+        if (this._clocks.map(clock => clock.position).join() !== previousPositions) {
+            this._destroyIndicators();
+            this._addIndicators();
+        }
 
-        Main.panel.addToStatusArea(this.uuid, this._indicator, insertIndex, 'center');
+        this._refresh();
+        this._scheduleNextTick();
     }
 
-    private _rebuildIndicator(): void {
-        if (this._indicator) {
-            this._indicator.destroy();
-            this._indicator = null;
-        }
-        this._addIndicator();
-        this._refresh();
+    private _getClockOptions(clock: ClockConfig): ClockFormatOptions {
+        const systemClockFormat =
+            this._interfaceSettings?.get_string('clock-format') === '12h' ? '12h' : '24h';
+        return {...clock, systemClockFormat};
+    }
+
+    private _getDateMenuIndex(): number {
+        const dateMenu = Main.panel.statusArea['dateMenu'] as PanelMenu.Button | undefined;
+        const centerBox = (Main.panel as unknown as {_centerBox?: St.BoxLayout})._centerBox;
+
+        if (dateMenu?.container && centerBox)
+            return centerBox.get_children().indexOf(dateMenu.container);
+
+        return -1;
+    }
+
+    private _addIndicators(): void {
+        const dateMenuIndex = this._getDateMenuIndex();
+        const leftCount = this._clocks.filter(clock => clock.position === 'left').length;
+
+        // Insert left clocks first, so that right clocks can be placed after the
+        // default clock's final index. Both sides keep the configured order.
+        let nextLeftIndex = Math.max(0, dateMenuIndex);
+        let nextRightIndex = dateMenuIndex + leftCount + 1;
+
+        const addAt = (index: number, insertIndex: number): void => {
+            const indicator: AdditionalTimezoneIndicator = new AdditionalTimezoneIndicator(
+                () => this.openPreferences(),
+                () => this._refreshPopover(indicator),
+            );
+            this._indicators[index] = indicator;
+            Main.panel.addToStatusArea(`${this.uuid}-${index}`, indicator, insertIndex, 'center');
+        };
+
+        this._clocks.forEach((clock, index) => {
+            if (clock.position === 'left')
+                addAt(index, nextLeftIndex++);
+        });
+        this._clocks.forEach((clock, index) => {
+            if (clock.position === 'right')
+                addAt(index, dateMenuIndex === -1 ? -1 : nextRightIndex++);
+        });
+    }
+
+    private _destroyIndicators(): void {
+        for (const indicator of this._indicators)
+            indicator.destroy();
+        this._indicators = [];
     }
 
     private _refresh(): void {
-        if (!this._indicator || !this._settings)
-            return;
-
-        const options = this._getClockOptions();
         const now = GLib.DateTime.new_now_local();
 
-        this._indicator.updatePanel(formatPanelClock(options, now));
-        if (this._indicator.isPopoverOpen())
-            this._indicator.updatePopover(formatPopoverDetails(options, now));
+        this._indicators.forEach((indicator, index) => {
+            const options = this._getClockOptions(this._clocks[index]);
+            indicator.updatePanel(formatPanelClock(options, now));
+            if (indicator.isPopoverOpen())
+                indicator.updatePopover(formatPopoverDetails(options, now));
+        });
     }
 
-    private _refreshPopover(): void {
-        if (!this._indicator || !this._settings)
+    private _refreshPopover(indicator: AdditionalTimezoneIndicator): void {
+        const clock = this._clocks[this._indicators.indexOf(indicator)];
+        if (!clock)
             return;
 
-        const options = this._getClockOptions();
         const now = GLib.DateTime.new_now_local();
-        this._indicator.updatePopover(formatPopoverDetails(options, now));
+        indicator.updatePopover(formatPopoverDetails(this._getClockOptions(clock), now));
     }
 
     private _scheduleNextTick(): void {
@@ -331,10 +328,10 @@ export default class AdditionalTimezoneClockExtension extends Extension {
             this._timeoutId = null;
         }
 
-        if (!this._settings)
+        if (this._clocks.length === 0)
             return;
 
-        const showSeconds = this._settings.get_boolean('show-seconds');
+        const showSeconds = this._clocks.some(clock => clock.showSeconds);
         const now = GLib.DateTime.new_now_local();
         const delaySeconds = showSeconds ? 1 : Math.max(1, 60 - now.get_second());
 

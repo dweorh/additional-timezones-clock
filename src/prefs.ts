@@ -13,14 +13,22 @@ import {
 } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 import {
+    CLOCKS_KEY,
+    createClock,
+    LABEL_MODE_VALUES,
+    loadClocks,
+    moveClock,
+    POSITION_VALUES,
+    saveClocks,
+    TIME_FORMAT_VALUES,
+    type ClockConfig,
+} from './lib/clockConfig.js';
+import {
     formatPanelClock,
-    formatPopoverDetails,
     formatTimeString,
     getEffectiveTimeFormat,
     toTargetDateTime,
     type ClockFormatOptions,
-    type ClockPosition,
-    type LabelMode,
     type TimeFormatMode,
 } from './lib/clockFormatter.js';
 import {
@@ -29,10 +37,6 @@ import {
     loadTimezoneCatalog,
     type TimezoneEntry,
 } from './lib/timezones.js';
-
-const POSITION_VALUES: ClockPosition[] = ['left', 'right'];
-const LABEL_MODE_VALUES: LabelMode[] = ['city', 'abbreviation', 'custom'];
-const TIME_FORMAT_VALUES: TimeFormatMode[] = ['system', '12h', '24h'];
 
 class TimezoneRowItem extends GObject.Object {
     static {
@@ -64,7 +68,7 @@ interface RowWidgets {
 function presentTimezonePicker(
     parentWindow: Adw.PreferencesWindow,
     catalog: TimezoneEntry[],
-    selectedTimezoneId: string,
+    selectedTimezoneId: string | null,
     effectiveFormat: '12h' | '24h',
     onSelect: (tzId: string) => void,
 ): void {
@@ -278,6 +282,157 @@ function presentTimezonePicker(
     searchEntry.grab_focus();
 }
 
+interface ClockRow {
+    row: Adw.ExpanderRow;
+    refresh: (options: ClockFormatOptions, now: GLib.DateTime) => void;
+}
+
+interface ClockRowActions {
+    /** Opens the timezone picker for this clock. */
+    pickTimezone: () => void;
+    update: (changes: Partial<ClockConfig>) => void;
+    /** Null when the clock cannot be moved or removed in that way. */
+    moveUp: (() => void) | null;
+    moveDown: (() => void) | null;
+    remove: (() => void) | null;
+}
+
+function createComboRow<T>(
+    title: string,
+    labels: string[],
+    values: T[],
+    selected: T,
+    onSelect: (value: T) => void,
+): Adw.ComboRow {
+    const row = new Adw.ComboRow({title, model: Gtk.StringList.new(labels)});
+    row.selected = Math.max(0, values.indexOf(selected));
+    row.connect('notify::selected', () => onSelect(values[row.selected] ?? values[0]));
+    return row;
+}
+
+function createSwitchRow(
+    title: string,
+    subtitle: string,
+    active: boolean,
+    onToggle: (active: boolean) => void,
+): Adw.SwitchRow {
+    const row = new Adw.SwitchRow({title, subtitle, active});
+    row.connect('notify::active', () => onToggle(row.active));
+    return row;
+}
+
+function createIconButton(
+    iconName: string,
+    tooltip: string,
+    onClick: (() => void) | null,
+): Gtk.Button {
+    const button = new Gtk.Button({
+        icon_name: iconName,
+        tooltip_text: tooltip,
+        valign: Gtk.Align.CENTER,
+        css_classes: ['flat'],
+        sensitive: onClick !== null,
+    });
+    if (onClick)
+        button.connect('clicked', onClick);
+    return button;
+}
+
+function createClockRow(clock: ClockConfig, actions: ClockRowActions): ClockRow {
+    const row = new Adw.ExpanderRow({use_markup: false});
+    // Adw.ExpanderRow places each new suffix before the previous ones.
+    row.add_suffix(createIconButton('user-trash-symbolic', _('Remove Clock'), actions.remove));
+    row.add_suffix(createIconButton('go-down-symbolic', _('Move Down'), actions.moveDown));
+    row.add_suffix(createIconButton('go-up-symbolic', _('Move Up'), actions.moveUp));
+
+    const timezoneRow = new Adw.ActionRow({
+        title: _('Timezone'),
+        activatable: true,
+        use_markup: false,
+    });
+    timezoneRow.add_suffix(new Gtk.Image({
+        icon_name: 'go-next-symbolic',
+        valign: Gtk.Align.CENTER,
+    }));
+    timezoneRow.connect('activated', () => actions.pickTimezone());
+    row.add_row(timezoneRow);
+
+    row.add_row(createComboRow(
+        _('Position'),
+        [_('Left of default clock'), _('Right of default clock')],
+        POSITION_VALUES,
+        clock.position,
+        position => actions.update({position}),
+    ));
+
+    row.add_row(createSwitchRow(
+        _('Show Place or Timezone Label'),
+        _('Display a label alongside the time (e.g. New York 04:30 AM)'),
+        clock.showLabel,
+        showLabel => actions.update({showLabel}),
+    ));
+
+    const labelModeRow = createComboRow(
+        _('Label Style'),
+        [
+            _('City name (e.g. New York)'),
+            _('Timezone abbreviation (e.g. EST)'),
+            _('Custom text'),
+        ],
+        LABEL_MODE_VALUES,
+        clock.labelMode,
+        labelMode => actions.update({labelMode}),
+    );
+    row.add_row(labelModeRow);
+
+    const customLabelRow = new Adw.EntryRow({
+        title: _('Custom Label'),
+        text: clock.customLabel,
+    });
+    customLabelRow.connect('changed', () => actions.update({customLabel: customLabelRow.text}));
+    row.add_row(customLabelRow);
+
+    row.add_row(createComboRow<TimeFormatMode>(
+        _('Time Format'),
+        [_('Follow System'), _('12-hour (AM/PM)'), _('24-hour')],
+        TIME_FORMAT_VALUES,
+        clock.timeFormat,
+        timeFormat => actions.update({timeFormat}),
+    ));
+
+    row.add_row(createSwitchRow(
+        _('Show Seconds'),
+        '',
+        clock.showSeconds,
+        showSeconds => actions.update({showSeconds}),
+    ));
+
+    row.add_row(createSwitchRow(
+        _('Show Day Difference Badge'),
+        _('Append +1d or -1d when the timezone is on a different date'),
+        clock.showDayOffset,
+        showDayOffset => actions.update({showDayOffset}),
+    ));
+
+    const refresh = (options: ClockFormatOptions, now: GLib.DateTime): void => {
+        const entry = findTimezoneEntry(options.timezoneId);
+        const targetNow = toTargetDateTime(now, options.timezoneId);
+        const offset = formatUtcOffset(targetNow.get_utc_offset());
+        const countrySummary = entry.countries.slice(0, 2).join(', ');
+
+        row.title = formatPanelClock(options, now).fullText;
+        row.subtitle = `${entry.id} (${offset})`;
+        timezoneRow.subtitle = countrySummary
+            ? `${entry.city}, ${countrySummary} · ${entry.id} (${offset})`
+            : `${entry.id} (${offset})`;
+
+        labelModeRow.sensitive = options.showLabel;
+        customLabelRow.visible = options.showLabel && options.labelMode === 'custom';
+    };
+
+    return {row, refresh};
+}
+
 export default class AdditionalTimezoneClockPreferences extends ExtensionPreferences {
     override async fillPreferencesWindow(window: Adw.PreferencesWindow): Promise<void> {
         const cancellable = new Gio.Cancellable();
@@ -288,8 +443,12 @@ export default class AdditionalTimezoneClockPreferences extends ExtensionPrefere
             schema_id: 'org.gnome.desktop.interface',
         });
 
+        // clockRows[i] always edits clocks[i].
+        let clocks = loadClocks(settings);
+        let clockRows: ClockRow[] = [];
+
         const page = new Adw.PreferencesPage({
-            title: _('Clock'),
+            title: _('Clocks'),
             icon_name: 'preferences-system-time-symbolic',
         });
         window.add(page);
@@ -300,177 +459,55 @@ export default class AdditionalTimezoneClockPreferences extends ExtensionPrefere
         });
         page.add(previewGroup);
 
-        const previewBox = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 6,
-            halign: Gtk.Align.CENTER,
+        const previewLabel = new Gtk.Label({
+            css_classes: ['title-4', 'numeric'],
+            justify: Gtk.Justification.CENTER,
+            wrap: true,
+            hexpand: true,
             margin_top: 14,
             margin_bottom: 14,
             margin_start: 16,
             margin_end: 16,
         });
-
-        const previewPillLabel = new Gtk.Label({
-            css_classes: ['title-3', 'numeric'],
-            selectable: false,
-        });
-
-        const previewMetaLabel = new Gtk.Label({
-            css_classes: ['dim-label', 'caption'],
-            selectable: false,
-        });
-
-        previewBox.append(previewPillLabel);
-        previewBox.append(previewMetaLabel);
-
-        const previewFrame = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            css_classes: ['card'],
-        });
-        previewFrame.append(previewBox);
+        const previewFrame = new Gtk.Box({css_classes: ['card']});
+        previewFrame.append(previewLabel);
         previewGroup.add(previewFrame);
 
-        // 2. Location & Timezone Group
-        const locationGroup = new Adw.PreferencesGroup({
-            title: _('Location'),
-            description: _('Choose any country and timezone to display in the top bar.'),
-        });
-        page.add(locationGroup);
-
-        const timezoneRow = new Adw.ActionRow({
-            title: _('Timezone'),
-            activatable: true,
-            use_markup: false,
-        });
-        timezoneRow.add_suffix(new Gtk.Image({
-            icon_name: 'go-next-symbolic',
+        // 2. Clock List Group
+        const addButton = new Gtk.Button({
             valign: Gtk.Align.CENTER,
-        }));
-        locationGroup.add(timezoneRow);
-
-        // 3. Top Bar Placement Group
-        const placementGroup = new Adw.PreferencesGroup({
-            title: _('Top Bar Placement'),
+            css_classes: ['flat'],
+            child: new Adw.ButtonContent({
+                icon_name: 'list-add-symbolic',
+                label: _('Add Clock'),
+            }),
         });
-        page.add(placementGroup);
-
-        const positionRow = new Adw.ComboRow({
-            title: _('Position'),
-            subtitle: _('Place the additional clock next to GNOME’s default clock'),
-            model: Gtk.StringList.new([
-                _('Left of default clock'),
-                _('Right of default clock'),
-            ]),
+        const clocksGroup = new Adw.PreferencesGroup({
+            title: _('Clocks'),
+            description: _('Expand a clock to change its timezone, position, and appearance.'),
+            header_suffix: addButton,
         });
-        const initialPosIndex = Math.max(
-            0,
-            POSITION_VALUES.indexOf(settings.get_string('position') as ClockPosition),
-        );
-        positionRow.selected = initialPosIndex;
-        placementGroup.add(positionRow);
+        page.add(clocksGroup);
 
-        // 4. Display & Formatting Group
-        const formatGroup = new Adw.PreferencesGroup({
-            title: _('Display and Formatting'),
+        const getClockOptions = (clock: ClockConfig): ClockFormatOptions => ({
+            ...clock,
+            systemClockFormat:
+                interfaceSettings.get_string('clock-format') === '12h' ? '12h' : '24h',
         });
-        page.add(formatGroup);
 
-        const showLabelRow = new Adw.SwitchRow({
-            title: _('Show Place or Timezone Label'),
-            subtitle: _('Display a label alongside the time (e.g. New York 04:30 AM)'),
-        });
-        settings.bind('show-label', showLabelRow, 'active', Gio.SettingsBindFlags.DEFAULT);
-        formatGroup.add(showLabelRow);
-
-        const labelModeRow = new Adw.ComboRow({
-            title: _('Label Style'),
-            model: Gtk.StringList.new([
-                _('City name (e.g. New York)'),
-                _('Timezone abbreviation (e.g. EST)'),
-                _('Custom text'),
-            ]),
-        });
-        const initialLabelModeIndex = Math.max(
-            0,
-            LABEL_MODE_VALUES.indexOf(settings.get_string('label-mode') as LabelMode),
-        );
-        labelModeRow.selected = initialLabelModeIndex;
-        formatGroup.add(labelModeRow);
-
-        const customLabelRow = new Adw.EntryRow({
-            title: _('Custom Label'),
-            text: settings.get_string('custom-label'),
-        });
-        formatGroup.add(customLabelRow);
-
-        const timeFormatRow = new Adw.ComboRow({
-            title: _('Time Format'),
-            model: Gtk.StringList.new([
-                _('Follow System'),
-                _('12-hour (AM/PM)'),
-                _('24-hour'),
-            ]),
-        });
-        const initialTimeFormatIndex = Math.max(
-            0,
-            TIME_FORMAT_VALUES.indexOf(settings.get_string('time-format') as TimeFormatMode),
-        );
-        timeFormatRow.selected = initialTimeFormatIndex;
-        formatGroup.add(timeFormatRow);
-
-        const showSecondsRow = new Adw.SwitchRow({
-            title: _('Show Seconds'),
-        });
-        settings.bind('show-seconds', showSecondsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
-        formatGroup.add(showSecondsRow);
-
-        const showDayOffsetRow = new Adw.SwitchRow({
-            title: _('Show Day Difference Badge'),
-            subtitle: _('Append +1d or -1d when the timezone is on a different date'),
-        });
-        settings.bind('show-day-offset', showDayOffsetRow, 'active', Gio.SettingsBindFlags.DEFAULT);
-        formatGroup.add(showDayOffsetRow);
-
-        // Helpers & live synchronization
-        const getClockOptions = (): ClockFormatOptions => {
-            const systemClockFormat =
-                interfaceSettings.get_string('clock-format') === '12h' ? '12h' : '24h';
-            return {
-                timezoneId: settings.get_string('timezone'),
-                showLabel: settings.get_boolean('show-label'),
-                labelMode: settings.get_string('label-mode') as LabelMode,
-                customLabel: settings.get_string('custom-label'),
-                timeFormat: settings.get_string('time-format') as TimeFormatMode,
-                systemClockFormat,
-                showSeconds: settings.get_boolean('show-seconds'),
-                showDayOffset: settings.get_boolean('show-day-offset'),
-            };
-        };
-
-        const syncControlsSensitivity = (): void => {
-            const showLabel = settings.get_boolean('show-label');
-            const labelMode = settings.get_string('label-mode') as LabelMode;
-            labelModeRow.sensitive = showLabel;
-            customLabelRow.visible = showLabel && labelMode === 'custom';
-        };
-
-        const refreshPreviewAndRow = (): void => {
-            const options = getClockOptions();
+        const refresh = (): void => {
             const now = GLib.DateTime.new_now_local();
-            const panelParts = formatPanelClock(options, now);
-            const popoverDetails = formatPopoverDetails(options, now);
+            clockRows.forEach((clockRow, index) =>
+                clockRow.refresh(getClockOptions(clocks[index]), now));
 
-            previewPillLabel.label = panelParts.fullText;
-            previewMetaLabel.label = `${popoverDetails.date} · ${popoverDetails.meta}`;
-
-            const entry = findTimezoneEntry(options.timezoneId);
-            const targetNow = toTargetDateTime(now, options.timezoneId);
-            const offset = formatUtcOffset(targetNow.get_utc_offset());
-            const countrySummary = entry.countries.slice(0, 2).join(', ');
-
-            timezoneRow.subtitle = countrySummary
-                ? `${entry.city}, ${countrySummary} · ${entry.id} (${offset})`
-                : `${entry.id} (${offset})`;
+            const textsAt = (position: ClockConfig['position']): string[] => clocks
+                .filter(clock => clock.position === position)
+                .map(clock => formatPanelClock(getClockOptions(clock), now).fullText);
+            previewLabel.label = [
+                ...textsAt('left'),
+                `[${_('Default clock')}]`,
+                ...textsAt('right'),
+            ].join('   ');
         };
 
         let previewTimeoutId: number | null = null;
@@ -480,7 +517,7 @@ export default class AdditionalTimezoneClockPreferences extends ExtensionPrefere
                 previewTimeoutId = null;
             }
 
-            const showSeconds = settings.get_boolean('show-seconds');
+            const showSeconds = clocks.some(clock => clock.showSeconds);
             const now = GLib.DateTime.new_now_local();
             const delaySeconds = showSeconds ? 1 : Math.max(1, 60 - now.get_second());
 
@@ -489,77 +526,83 @@ export default class AdditionalTimezoneClockPreferences extends ExtensionPrefere
                 delaySeconds,
                 () => {
                     previewTimeoutId = null;
-                    refreshPreviewAndRow();
+                    refresh();
                     schedulePreviewTick();
                     return GLib.SOURCE_REMOVE;
                 },
             );
         };
 
-        // UI -> GSettings bindings
-        timezoneRow.connect('activated', () => {
-            const options = getClockOptions();
+        const pickTimezone = (
+            template: ClockConfig | undefined,
+            selectedTimezoneId: string | null,
+            onSelect: (tzId: string) => void,
+        ): void => {
             const effectiveFormat = getEffectiveTimeFormat(
-                options.timeFormat,
-                options.systemClockFormat,
+                template?.timeFormat ?? 'system',
+                interfaceSettings.get_string('clock-format') === '12h' ? '12h' : '24h',
             );
-            presentTimezonePicker(window, catalog, options.timezoneId, effectiveFormat, tzId => {
-                settings.set_string('timezone', tzId);
+            presentTimezonePicker(window, catalog, selectedTimezoneId, effectiveFormat, onSelect);
+        };
+
+        const updateClock = (index: number, changes: Partial<ClockConfig>): void => {
+            clocks = clocks.map((clock, i) => i === index ? {...clock, ...changes} : clock);
+            saveClocks(settings, clocks);
+            refresh();
+            schedulePreviewTick();
+        };
+
+        const rebuildRows = (expandedIndex = -1): void => {
+            for (const {row} of clockRows)
+                clocksGroup.remove(row);
+
+            clockRows = clocks.map((clock, index) => createClockRow(clock, {
+                pickTimezone: () => pickTimezone(clocks[index], clocks[index].timezoneId, timezoneId =>
+                    updateClock(index, {timezoneId})),
+                update: changes => updateClock(index, changes),
+                moveUp: index > 0 ? () => moveRow(index, -1) : null,
+                moveDown: index < clocks.length - 1 ? () => moveRow(index, 1) : null,
+                remove: clocks.length > 1
+                    ? () => replaceClocks(clocks.filter((_clock, i) => i !== index))
+                    : null,
+            }));
+
+            clockRows.forEach(({row}, index) => {
+                row.expanded = index === expandedIndex;
+                clocksGroup.add(row);
+            });
+            refresh();
+            schedulePreviewTick();
+        };
+
+        const replaceClocks = (newClocks: ClockConfig[], expandedIndex = -1): void => {
+            clocks = newClocks;
+            saveClocks(settings, clocks);
+            rebuildRows(expandedIndex);
+        };
+
+        const moveRow = (index: number, delta: number): void => {
+            const wasExpanded = clockRows[index].row.expanded;
+            replaceClocks(moveClock(clocks, index, delta), wasExpanded ? index + delta : -1);
+        };
+
+        addButton.connect('clicked', () => {
+            pickTimezone(clocks.at(-1), null, timezoneId => {
+                replaceClocks([...clocks, createClock(timezoneId, clocks.at(-1))], clocks.length);
             });
         });
 
-        positionRow.connect('notify::selected', () => {
-            const selected = POSITION_VALUES[positionRow.selected] ?? 'right';
-            if (settings.get_string('position') !== selected)
-                settings.set_string('position', selected);
+        // Rebuild only for changes made outside this window (e.g. with dconf), so
+        // that editing a row never replaces the widget being edited.
+        const settingsSignalId = settings.connect(`changed::${CLOCKS_KEY}`, () => {
+            const storedClocks = loadClocks(settings);
+            if (JSON.stringify(storedClocks) === JSON.stringify(clocks))
+                return;
+            clocks = storedClocks;
+            rebuildRows();
         });
 
-        labelModeRow.connect('notify::selected', () => {
-            const selected = LABEL_MODE_VALUES[labelModeRow.selected] ?? 'city';
-            if (settings.get_string('label-mode') !== selected)
-                settings.set_string('label-mode', selected);
-        });
-
-        customLabelRow.connect('changed', () => {
-            if (settings.get_string('custom-label') !== customLabelRow.text)
-                settings.set_string('custom-label', customLabelRow.text);
-        });
-
-        timeFormatRow.connect('notify::selected', () => {
-            const selected = TIME_FORMAT_VALUES[timeFormatRow.selected] ?? 'system';
-            if (settings.get_string('time-format') !== selected)
-                settings.set_string('time-format', selected);
-        });
-
-        // GSettings -> UI sync
-        const settingsSignalId = settings.connect('changed', (_s, key: string) => {
-            if (key === 'position') {
-                const idx = POSITION_VALUES.indexOf(settings.get_string('position') as ClockPosition);
-                if (idx >= 0 && positionRow.selected !== idx)
-                    positionRow.selected = idx;
-            } else if (key === 'label-mode') {
-                const idx = LABEL_MODE_VALUES.indexOf(settings.get_string('label-mode') as LabelMode);
-                if (idx >= 0 && labelModeRow.selected !== idx)
-                    labelModeRow.selected = idx;
-            } else if (key === 'custom-label') {
-                const val = settings.get_string('custom-label');
-                if (customLabelRow.text !== val)
-                    customLabelRow.text = val;
-            } else if (key === 'time-format') {
-                const idx = TIME_FORMAT_VALUES.indexOf(settings.get_string('time-format') as TimeFormatMode);
-                if (idx >= 0 && timeFormatRow.selected !== idx)
-                    timeFormatRow.selected = idx;
-            } else if (key === 'show-seconds') {
-                schedulePreviewTick();
-            }
-
-            syncControlsSensitivity();
-            refreshPreviewAndRow();
-        });
-
-        const interfaceSignalId = interfaceSettings.connect('changed::clock-format', () => {
-            refreshPreviewAndRow();
-        });
+        const interfaceSignalId = interfaceSettings.connect('changed::clock-format', refresh);
 
         window.connect('close-request', () => {
             cancellable.cancel();
@@ -572,8 +615,6 @@ export default class AdditionalTimezoneClockPreferences extends ExtensionPrefere
             return false;
         });
 
-        syncControlsSensitivity();
-        refreshPreviewAndRow();
-        schedulePreviewTick();
+        rebuildRows();
     }
 }

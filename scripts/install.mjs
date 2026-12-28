@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 const rootDir = resolve(import.meta.dirname, '..');
 const zipPath = resolve(
     rootDir,
-    'dist/additional-timezone-clock@puyanfar.github.io.shell-extension.zip',
+    'dist/additional-timezones-clock@dweorh.github.io.shell-extension.zip',
 );
 
 execFileSync('node', [resolve(rootDir, 'scripts/pack.mjs')], {

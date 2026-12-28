@@ -1,4 +1,4 @@
-UUID := additional-timezone-clock@puyanfar.github.io
+UUID := additional-timezones-clock@dweorh.github.io
 
 .PHONY: typecheck build test pack install enable disable prefs devkit clean
 

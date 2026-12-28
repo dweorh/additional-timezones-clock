@@ -2,6 +2,14 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.additional-timezone-clock"
           path="/org/gnome/shell/extensions/additional-timezone-clock/">
+    <key name="clocks" type="aa{sv}">
+      <default>[]</default>
+      <summary>Additional clocks</summary>
+      <description>Ordered list of the additional top-bar clocks. Each entry holds the timezone, position, show-label, label-mode, custom-label, time-format, show-seconds and show-day-offset of one clock; missing properties use the defaults of the keys below.</description>
+    </key>
+
+    <!-- The keys below configured the only clock before the "clocks" list existed.
+         They are read only until "clocks" is first saved, to preserve the old setup. -->
     <key name="timezone" type="s">
       <default>'UTC'</default>
       <summary>Selected IANA timezone</summary>

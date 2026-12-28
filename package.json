@@ -7,7 +7,7 @@
   "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",
-    "url": "https://github.com/puyanfar/additional-timezone-clock.git"
+    "url": "https://github.com/dweorh/additional-timezones-clock.git"
   },
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.tests.json --noEmit",

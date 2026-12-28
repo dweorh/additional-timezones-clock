@@ -21,6 +21,7 @@ execFileSync(existsSync(tscBin) ? tscBin : 'tsc', ['-p', resolve(rootDir, 'tscon
 const testFiles = [
     resolve(buildTestsDir, 'tests/test_timezones.js'),
     resolve(buildTestsDir, 'tests/test_clock_formatter.js'),
+    resolve(buildTestsDir, 'tests/test_clock_config.js'),
 ];
 
 for (const testFile of testFiles) {
